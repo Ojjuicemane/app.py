@@ -1,0 +1,186 @@
+graph TD
+    User((User)) -->|Inputs & Adjustments| UI
+    UI -->|Trigger Calculation| Engine[Financial Engine (Python)]
+    
+    subgraph Data Layer
+        HUD -->|JSON| Ingest
+        Treasury -->|JSON| Ingest
+        Static -->|CSV| Ingest
+    end
+    
+    Ingest -->|Normalized DataFrames| Engine
+    
+    Engine -->|Amortization Schedule| Model[Cash Flow Model]
+    Engine -->|Sources & Uses| Model
+    
+    Model -->|Results & KPIs| UI
+    Model -->|Export| Excel
+import pandas as pd
+import requests
+import streamlit as st
+
+class DataLoader:
+    def __init__(self, api_token):
+        self.base_url = "https://www.huduser.gov/hudapi/public"
+        self.headers = {"Authorization": "Bearer {0}".format(api_token)}
+    
+    def get_hud_data(self, entity_id, year="2025"):
+        """
+        Fetches Income Limits and FMRs for a specific geography.
+        Ref: 
+        """
+        endpoints = {
+            "fmr": f"/fmr/data/{entity_id}?year={year}",
+            "il": f"/il/data/{entity_id}?year={year}"
+        }
+        data = {}
+        for key, endpoint in endpoints.items():
+            try:
+                response = requests.get(self.base_url + endpoint, headers=self.headers)
+                if response.status_code == 200:
+                    data[key] = response.json()
+                else:
+                    st.error(f"Error fetching {key}: {response.status_code}")
+            except Exception as e:
+                st.error(f"API Connection Failed: {str(e)}")
+        return data
+
+    def load_seed_data(self):
+        """
+        Loads the static Excel artifacts as the baseline model.
+        """
+        unit_mix = pd.read_csv("Excel Doc.xlsx - Units & Income.csv")
+        expenses = pd.read_csv("Excel Doc.xlsx - Operating Expenses.csv")
+        return unit_mix, expenses
+import numpy_financial as npf
+
+class FinancialEngine:
+    def __init__(self, loan_amount, rate, term_years):
+        self.loan_amount = loan_amount
+        self.rate = rate
+        self.term_years = term_years
+        
+    def calculate_pmt_30_360(self):
+        """
+        Calculates monthly payment using 30/360 convention.
+        Rate is strictly divided by 12, regardless of month length.
+        Ref: 
+        """
+        monthly_rate = self.rate / 12
+        periods = self.term_years * 12
+        
+        if monthly_rate == 0:
+            return self.loan_amount / periods
+            
+        payment = self.loan_amount * (monthly_rate * (1 + monthly_rate)**periods) / ((1 + monthly_rate)**periods - 1)
+        return payment
+
+    def generate_amortization_table(self):
+        """
+        Generates the full 40-year schedule.
+        """
+        payment = self.calculate_pmt_30_360()
+        balance = self.loan_amount
+        monthly_rate = self.rate / 12
+        schedule =
+        
+        for period in range(1, (self.term_years * 12) + 1):
+            interest = balance * monthly_rate
+            principal = payment - interest
+            balance -= principal
+            schedule.append({
+                "Period": period,
+                "Payment": payment,
+                "Interest": interest,
+                "Principal": principal,
+                "Balance": max(0, balance)
+            })
+            
+        return pd.DataFrame(schedule)
+
+class ConstructionInterest:
+    @staticmethod
+    def calculate_hfa_method(bond_lt, bond_st, rate_lt, rate_st, months):
+        """
+        Calculates construction interest assuming 100% draw on Day 1.
+        Ref: 
+        """
+        interest_lt = bond_lt * rate_lt * (months / 12)
+        interest_st = bond_st * rate_st * (months / 12)
+        return interest_lt + interest_st
+def run_waterfall(noi, debt_service, reserves, deferred_fee_balance):
+    """
+    Allocates cash flow according to the priority defined in.
+    """
+    waterfall = {}
+    
+    # Step 1: Debt Service
+    cf_after_debt = noi - debt_service
+    waterfall = noi / debt_service if debt_service > 0 else 0
+    
+    # Step 2: Reserves
+    cf_after_reserves = cf_after_debt - reserves
+    
+    # Step 3: Deferred Developer Fee
+    # Fee is paid from available cash flow until balance is 0
+    fee_payment = max(0, min(cf_after_reserves, deferred_fee_balance))
+    remaining_fee_balance = deferred_fee_balance - fee_payment
+    
+    cf_distributable = cf_after_reserves - fee_payment
+    
+    return {
+        "NOI": noi,
+        "CF After Debt": cf_after_debt,
+        "Deferred Fee Payment": fee_payment,
+        "Remaining Fee Balance": remaining_fee_balance,
+        "Distributable Cash": cf_distributable
+    }
+import streamlit as st
+import pandas as pd
+from data_loader import DataLoader
+from financial_engine import FinancialEngine, ConstructionInterest
+
+st.set_page_config(page_title="River II Underwriting Platform", layout="wide")
+
+st.title("River II Apartments: Digital Proforma")
+
+# Sidebar for Inputs
+st.sidebar.header("Global Assumptions")
+bond_rate_input = st.sidebar.number_input("Perm Loan Rate (%)", value=6.05, step=0.05) / 100
+vacancy_rate = st.sidebar.slider("Vacancy Rate (%)", 3.0, 10.0, 5.0) / 100
+hfa_draw_method = st.sidebar.checkbox("Use HFA 100% Draw Logic?", value=True)
+
+# API Integration Section
+st.subheader("Regulatory Data Sync")
+if st.button("Fetch Live HUD Data (Bronx County)"):
+    loader = DataLoader(api_token=st.secrets)
+    hud_data = loader.get_hud_data("36005") # Bronx FIPS
+    st.success(f"Synced with HUD FY{hud_data['fmr']['year']} Data")
+    st.json(hud_data['il']['data']) # Display raw data for audit
+
+# Calculation Execution
+# 1. Recalculate Revenue
+base_income = 6560074 # From  seed data
+adjusted_income = base_income * (1 - vacancy_rate)
+
+# 2. Recalculate Debt Service
+engine = FinancialEngine(loan_amount=33150000, rate=bond_rate_input, term_years=40)
+amort_schedule = engine.generate_amortization_table()
+annual_debt_service = amort_schedule['Payment'].sum() / 40 # Average annual
+
+# 3. Display Key Metrics
+col1, col2, col3 = st.columns(3)
+col1.metric("Effective Gross Income", f"${adjusted_income:,.0f}")
+col2.metric("Annual Debt Service", f"${annual_debt_service:,.0f}")
+col3.metric("DSCR", f"{adjusted_income / annual_debt_service:.2f}")
+
+# 4. Sources and Uses Visualization
+st.subheader("Sources and Uses Balancing")
+#... (Code to display S&U table and calculate Gap)
+FROM python:3.9-slim
+WORKDIR /app
+COPY requirements.txt.
+RUN pip install -r requirements.txt
+COPY..
+EXPOSE 8501
+CMD ["streamlit", "run", "app.py", "--server.port=8501", "--server.address=0.0.0.0"]
